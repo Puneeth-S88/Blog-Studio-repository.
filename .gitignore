@@ -2,9 +2,12 @@
 .env
 .env.*
 !.env.example
-*.json
-service-account*.json
-firebase-adminsdk*.json
+.dev.vars
+*service-account*.json
+*firebase-adminsdk*.json
+serviceAccountKey*.json
+credentials*.json
+*secret*.json
 *.pem
 *.key
 
