@@ -9,6 +9,7 @@ import {
   requireProjectMemberManage
 } from "./auth/authorize.js";
 import { commitWithAudit, getIdempotentResult, verifyAuditChain } from "./audit/auditChain.js";
+import { FirebaseAuthRestAdapter } from "./services/firebaseAuthRest.js";
 import { FirestoreRestStore, GoogleServiceAccountAuth } from "./services/firestoreRest.js";
 import { RateAndQuotaTracker } from "./utils/rateLimit.js";
 
@@ -37,19 +38,28 @@ async function readJsonBody(request) {
 
 export function createApp({
   storeFactory = null,
+  authAdminFactory = null,
   jwksProvider = DEFAULT_JWKS_PROVIDER,
   rateTracker = DEFAULT_RATE_TRACKER,
   nowSec = () => Math.floor(Date.now() / 1000)
 } = {}) {
-  function resolveStore(env) {
+  function resolveServices(env) {
     if (storeFactory) {
-      return storeFactory(env);
+      return {
+        store: storeFactory(env),
+        authAdmin: authAdminFactory ? authAdminFactory(env) : null
+      };
     }
     if (!env?.FIREBASE_PROJECT_ID || !env?.FIREBASE_SERVICE_ACCOUNT_JSON) {
       throw new Error("Backend store is not configured");
     }
     const auth = new GoogleServiceAccountAuth(env.FIREBASE_SERVICE_ACCOUNT_JSON);
-    return new FirestoreRestStore({ projectId: env.FIREBASE_PROJECT_ID, auth });
+    return {
+      store: new FirestoreRestStore({ projectId: env.FIREBASE_PROJECT_ID, auth }),
+      authAdmin: authAdminFactory
+        ? authAdminFactory(env)
+        : new FirebaseAuthRestAdapter({ projectId: env.FIREBASE_PROJECT_ID, auth })
+    };
   }
 
   return {
@@ -99,8 +109,9 @@ export function createApp({
       }
 
       let store;
+      let authAdmin;
       try {
-        store = resolveStore(env);
+        ({ store, authAdmin } = resolveServices(env));
       } catch {
         return jsonError(503, "BACKEND_UNCONFIGURED", "Trusted backend is not configured");
       }
@@ -162,6 +173,14 @@ export function createApp({
             createdBy: actor.uid
           };
 
+          if (authAdmin) {
+            await authAdmin.createUser({
+              uid: body.uid,
+              email: body.email,
+              displayName: body.displayName
+            });
+          }
+
           const result = await commitWithAudit(store, {
             requestId,
             actorUid: actor.uid,
@@ -181,6 +200,10 @@ export function createApp({
         const userStatusMatch = path.match(/^\/users\/([^/]+)\/status$/);
         if (method === "POST" && userStatusMatch) {
           requireOrgRoles(actor, ["Super Admin", "Admin"]);
+          const replayed = await getIdempotentResult(store, requestId);
+          if (replayed) {
+            return Response.json(replayed, { status: 200 });
+          }
           const targetUid = userStatusMatch[1];
           const body = await readJsonBody(request);
           const nextStatus = body?.accountStatus;
@@ -214,6 +237,13 @@ export function createApp({
             updatedAt: new Date().toISOString()
           };
 
+          if (authAdmin) {
+            await authAdmin.setUserDisabled({
+              uid: targetUid,
+              disabled: nextStatus === "Suspended" || nextStatus === "Removed"
+            });
+          }
+
           const result = await commitWithAudit(store, {
             requestId,
             actorUid: actor.uid,
@@ -241,6 +271,10 @@ export function createApp({
         if (method === "PUT" && memberMatch) {
           const [, projectId, targetUid] = memberMatch;
           await requireProjectMemberManage(store, actor, projectId, targetUid);
+          const replayed = await getIdempotentResult(store, requestId);
+          if (replayed) {
+            return Response.json(replayed, { status: 200 });
+          }
           const body = await readJsonBody(request);
           if (!PROJECT_ROLES.has(body?.projectRole)) {
             return jsonError(400, "INVALID_ROLE", "Valid projectRole is required");
@@ -251,7 +285,7 @@ export function createApp({
           const eventType = existing.exists ? "MEMBER_ROLE_CHANGED" : "MEMBER_ADDED";
           const nextDoc = {
             projectRole: body.projectRole,
-            permissions: body.permissions && typeof body.permissions === "object" ? body.permissions : {},
+            perms: body.perms && typeof body.perms === "object" ? body.perms : {},
             status: "Active",
             memberEpoch: (existing.data?.memberEpoch || 0) + 1,
             updatedAt: new Date().toISOString(),

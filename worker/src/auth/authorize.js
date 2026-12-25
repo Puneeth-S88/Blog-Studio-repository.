@@ -68,7 +68,7 @@ export async function requireProjectMemberManage(store, user, projectId, targetU
   if (membership.projectRole === "Project Manager") {
     return;
   }
-  if (membership.projectRole === "Editor" && membership.permissions?.["members.manage"] === true) {
+  if (membership.projectRole === "Editor" && membership.perms?.["members.manage"] === true) {
     return;
   }
   throw new AuthorizationError(403, "FORBIDDEN", "Insufficient project permissions");

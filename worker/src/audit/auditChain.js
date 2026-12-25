@@ -1,7 +1,7 @@
 import { canonicalJson, sha256Hex } from "../utils/crypto.js";
 
 const GENESIS_HASH = "0".repeat(64);
-const HEAD_PATH = "audit_meta/head";
+const HEAD_PATH = "auditHead/main";
 
 /**
  * Computes the deterministic SHA-256 hash of an audit event.
@@ -94,7 +94,7 @@ export async function commitWithAudit(
     const writes = [
       ...businessWrites,
       {
-        path: `audit_events/${nextSeq}`,
+        path: `auditLogs/${nextSeq}`,
         type: "set",
         data: auditEvent,
         precondition: { exists: false }
@@ -172,7 +172,7 @@ export async function verifyAuditChain(store, { fromSeq = 1, toSeq = null } = {}
   const targetEnd = toSeq !== null ? Math.min(toSeq, headDoc.data.sequence) : headDoc.data.sequence;
   let expectedPrevHash = GENESIS_HASH;
   if (fromSeq > 1) {
-    const prevDoc = await store.getDocument(`audit_events/${fromSeq - 1}`);
+    const prevDoc = await store.getDocument(`auditLogs/${fromSeq - 1}`);
     if (!prevDoc.exists) {
       return { valid: false, error: `Missing predecessor event ${fromSeq - 1}` };
     }
@@ -181,7 +181,7 @@ export async function verifyAuditChain(store, { fromSeq = 1, toSeq = null } = {}
 
   let checkedCount = 0;
   for (let seq = fromSeq; seq <= targetEnd; seq += 1) {
-    const evDoc = await store.getDocument(`audit_events/${seq}`);
+    const evDoc = await store.getDocument(`auditLogs/${seq}`);
     if (!evDoc.exists) {
       return { valid: false, brokenAt: seq, error: `Gap in audit chain at sequence ${seq}` };
     }

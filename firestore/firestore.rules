@@ -17,14 +17,16 @@ rules_version = '2';
 // ============================================================================
 //
 // Collection: users/{uid}
-//   - uid: string (required, immutable)
-//   - email: string (optional, PII)
+//   - uid: string (optional, immutable)
+//   - email: string (required, PII)
 //   - displayName: string (optional)
-//   - role: string (required: 'super_admin' | 'admin' | 'member')
-//   - status: string (required: 'active' | 'suspended' | 'disabled')
-//   - permissions: list<string> (optional, e.g. ['audit.view'])
-//   - createdAt: timestamp (required, immutable)
-//   - updatedAt: timestamp (required)
+//   - organizationRole: string (required: 'Super Admin' | 'SuperAdmin' | 'Admin' | 'Member')
+//   - accountStatus: string (required: 'Active' | 'Invited' | 'Suspended' | 'Removed')
+//   - perms: map<string, bool> (optional, e.g. { 'audit.view': true })
+//   - sessionEpoch: int (optional)
+//   - createdBy: string (optional, immutable)
+//   - createdAt: timestamp | string (required, immutable)
+//   - updatedAt: timestamp | string (optional)
 //
 // Collection: projects/{projectId}
 //   - projectId: string (required, immutable)
@@ -35,12 +37,14 @@ rules_version = '2';
 //   - updatedAt: timestamp (required)
 //
 // Collection: projects/{projectId}/members/{uid}
-//   - uid: string (required, immutable)
-//   - projectId: string (required, immutable)
-//   - role: string (required: 'Writer' | 'Editor' | 'PM' | 'Viewer')
-//   - status: string (required: 'active' | 'inactive' | 'removed')
-//   - addedAt: timestamp (required, immutable)
-//   - addedBy: string (required, immutable)
+//   - uid: string (optional, immutable)
+//   - projectId: string (optional, immutable)
+//   - projectRole: string (required: 'Project Manager' | 'PM' | 'Editor' | 'Writer' | 'Viewer')
+//   - status: string (required: 'Active' | 'Removed')
+//   - perms: map<string, bool> (optional, e.g. { 'members.manage': true })
+//   - memberEpoch: int (optional)
+//   - updatedAt: timestamp | string (optional)
+//   - updatedBy: string (optional)
 //
 // Collection: projects/{projectId}/articles/{articleId}
 //   - articleId: string (optional, 1..128 chars, immutable)
@@ -71,8 +75,8 @@ rules_version = '2';
 //   - createdBy: string (required, must equal auth.uid on create, immutable)
 //   - createdAt: timestamp (required, immutable)
 //
-// Collection: audit_events/{seq} & audit_meta/{doc}
-//   - Server-managed immutable audit log & metadata.
+// Collection: auditLogs/{seq} & auditHead/{doc}
+//   - Server-managed immutable hash-chained audit log & head pointer.
 //
 // Collection: idempotency/{reqId}
 //   - Server-only idempotency keys.
@@ -112,45 +116,39 @@ service cloud.firestore {
     }
 
     function isUserActiveData(userData) {
-      return (
-        ('status' in userData && userData.status in ['active', 'Active', 'ACTIVE']) ||
-        ('active' in userData && userData.active == true)
-      );
+      return 'accountStatus' in userData &&
+        userData.accountStatus == 'Active';
     }
 
     function isMemberActiveData(memberData) {
-      return (
-        ('status' in memberData && memberData.status in ['active', 'Active', 'ACTIVE']) ||
-        ('active' in memberData && memberData.active == true)
-      );
+      return 'status' in memberData &&
+        memberData.status == 'Active';
     }
 
     function isOrgSuperAdminData(userData) {
-      return 'role' in userData &&
-        userData.role in ['super_admin', 'SuperAdmin', 'SUPER_ADMIN', 'Super Admin'];
+      return 'organizationRole' in userData &&
+        userData.organizationRole in ['Super Admin', 'SuperAdmin'];
     }
 
     function isOrgAdminData(userData) {
-      return 'role' in userData &&
-        userData.role in [
-          'super_admin', 'SuperAdmin', 'SUPER_ADMIN', 'Super Admin',
-          'admin', 'Admin', 'ADMIN'
-        ];
+      return 'organizationRole' in userData &&
+        userData.organizationRole in ['Super Admin', 'SuperAdmin', 'Admin'];
     }
 
     function canViewAuditData(userData) {
       return isOrgSuperAdminData(userData) || (
-        'role' in userData &&
-        userData.role in ['admin', 'Admin', 'ADMIN'] &&
-        'permissions' in userData &&
-        userData.permissions is list &&
-        'audit.view' in userData.permissions
+        'organizationRole' in userData &&
+        userData.organizationRole == 'Admin' &&
+        'perms' in userData &&
+        userData.perms is map &&
+        'audit.view' in userData.perms &&
+        userData.perms['audit.view'] == true
       );
     }
 
     function canWriteArticleRole(memberData) {
-      return 'role' in memberData &&
-        memberData.role in ['Writer', 'Editor', 'PM', 'writer', 'editor', 'pm'];
+      return 'projectRole' in memberData &&
+        memberData.projectRole in ['Project Manager', 'PM', 'Editor', 'Writer'];
     }
 
     // Single-lookup active org admin check (1 get() call)
@@ -368,15 +366,15 @@ service cloud.firestore {
       }
     }
 
-    // audit_events/{seq} & audit_meta/{doc}:
+    // auditLogs/{seq} & auditHead/{doc}:
     //   - All client writes denied.
-    //   - Reads restricted to active Super Admin or active Admin with 'audit.view' (1 get() call).
-    match /audit_events/{seq} {
+    //   - Reads restricted to active Super Admin or active Admin with perms['audit.view'] == true (1 get() call).
+    match /auditLogs/{seq} {
       allow read: if isAuthenticated() && canReadAudit();
       allow create, update, delete: if false;
     }
 
-    match /audit_meta/{doc} {
+    match /auditHead/{doc} {
       allow read: if isAuthenticated() && canReadAudit();
       allow create, update, delete: if false;
     }

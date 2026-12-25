@@ -280,7 +280,7 @@ test("PoC-1: tamper detection catches modified audit event", async () => {
   }
 
   // Tamper with event 3 directly in store.
-  const ev3 = store.docs.get("audit_events/3");
+  const ev3 = store.docs.get("auditLogs/3");
   ev3.data.targetId = "tampered-target";
 
   const verifyRes = await app.handle(
@@ -318,7 +318,7 @@ test("PoC-1: fault injection between business write and audit write leaves zero 
 
   assert.equal(res.status, 500);
   assert.equal((await store.getDocument("users/fault-user")).exists, false);
-  assert.equal((await store.getDocument("audit_meta/head")).exists, false);
+  assert.equal((await store.getDocument("auditHead/main")).exists, false);
   assert.equal((await store.getDocument("idempotency/req-fault-1")).exists, false);
 });
 
@@ -349,7 +349,122 @@ test("PoC-1: repeating same requestId 5 times creates exactly 1 business change 
   }
 
   assert.equal((await store.getDocument("users/idem-user")).exists, true);
-  assert.equal((await store.getDocument("audit_meta/head")).data.sequence, 1);
+  assert.equal((await store.getDocument("auditHead/main")).data.sequence, 1);
+});
+
+test("PoC-1: cross-project isolation, Editor perms, status/member idempotency, and authAdmin hooks", async () => {
+  const authCalls = [];
+  const keyInfo = await createTestKeyPair("k-iso");
+  const store = new InMemoryFirestoreStore();
+  seedUsers(store);
+  store.docs.set("users/pm-a", {
+    data: { email: "pma@example.com", organizationRole: "Member", accountStatus: "Active", sessionEpoch: 1 },
+    updateTime: "v-pma"
+  });
+  store.docs.set("projects/proj-a/members/pm-a", {
+    data: { projectRole: "Project Manager", perms: {}, status: "Active", memberEpoch: 1 },
+    updateTime: "v-m1"
+  });
+  store.docs.set("projects/proj-b/members/writer-1", {
+    data: { projectRole: "Editor", perms: {}, status: "Active", memberEpoch: 1 },
+    updateTime: "v-m2"
+  });
+
+  const app = createApp({
+    storeFactory: () => store,
+    authAdminFactory: () => ({
+      async createUser(u) { authCalls.push({ op: "createUser", ...u }); },
+      async setUserDisabled(u) { authCalls.push({ op: "setUserDisabled", ...u }); }
+    }),
+    jwksProvider: { async getKey() { return keyInfo.publicKey; } },
+    rateTracker: new RateAndQuotaTracker({ perMinuteLimit: 5000 })
+  });
+
+  const now = Math.floor(Date.now() / 1000);
+  const signFor = (uid) => signJwt({
+    header: { alg: "RS256", typ: "JWT", kid: "k-iso" },
+    payload: { iss: `https://securetoken.google.com/${PROJECT_ID}`, aud: PROJECT_ID, sub: uid, iat: now - 10, exp: now + 3600 },
+    privateKey: keyInfo.privateKey
+  });
+
+  const pmAToken = await signFor("pm-a");
+  const writerToken = await signFor("writer-1");
+  const superToken = await signFor("super-1");
+
+  // Cross-project: PM of proj-a cannot manage members in proj-b
+  const crossProj = await app.handle(
+    new Request("https://worker.local/projects/proj-b/members/admin-1", {
+      method: "PUT",
+      headers: { authorization: `Bearer ${pmAToken}`, "x-request-id": "cp-1", "content-type": "application/json" },
+      body: JSON.stringify({ projectRole: "Viewer" })
+    }),
+    makeEnv()
+  );
+  assert.equal(crossProj.status, 403);
+
+  // Editor without members.manage in proj-b cannot manage members
+  const noPerm = await app.handle(
+    new Request("https://worker.local/projects/proj-b/members/pm-a", {
+      method: "PUT",
+      headers: { authorization: `Bearer ${writerToken}`, "x-request-id": "np-1", "content-type": "application/json" },
+      body: JSON.stringify({ projectRole: "Viewer" })
+    }),
+    makeEnv()
+  );
+  assert.equal(noPerm.status, 403);
+
+  // PM of proj-a can add member in proj-a, and replay returns 200 replayed:true
+  for (let i = 0; i < 2; i += 1) {
+    const okMem = await app.handle(
+      new Request("https://worker.local/projects/proj-a/members/writer-1", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${pmAToken}`, "x-request-id": "mem-idem-1", "content-type": "application/json" },
+        body: JSON.stringify({ projectRole: "Editor", perms: { "members.manage": true } })
+      }),
+      makeEnv()
+    );
+    assert.equal(okMem.status, 200);
+    const body = await okMem.json();
+    assert.equal(body.replayed, i > 0);
+  }
+
+  // authAdmin createUser + suspend + reactivate + idempotency replay
+  const cRes = await app.handle(
+    new Request("https://worker.local/users", {
+      method: "POST",
+      headers: { authorization: `Bearer ${superToken}`, "x-request-id": "u-auth-1", "content-type": "application/json" },
+      body: JSON.stringify({ uid: "u-new", email: "unew@example.com", organizationRole: "Member" })
+    }),
+    makeEnv()
+  );
+  assert.equal(cRes.status, 201);
+
+  for (let i = 0; i < 2; i += 1) {
+    const sRes = await app.handle(
+      new Request("https://worker.local/users/u-new/status", {
+        method: "POST",
+        headers: { authorization: `Bearer ${superToken}`, "x-request-id": "s-idem-1", "content-type": "application/json" },
+        body: JSON.stringify({ accountStatus: "Suspended" })
+      }),
+      makeEnv()
+    );
+    assert.equal(sRes.status, 200);
+    assert.equal((await sRes.json()).replayed, i > 0);
+  }
+
+  const rRes = await app.handle(
+    new Request("https://worker.local/users/u-new/status", {
+      method: "POST",
+      headers: { authorization: `Bearer ${superToken}`, "x-request-id": "s-react-1", "content-type": "application/json" },
+      body: JSON.stringify({ accountStatus: "Active" })
+    }),
+    makeEnv()
+  );
+  assert.equal(rRes.status, 200);
+  assert.equal(authCalls.length, 3);
+  assert.equal(authCalls[0].op, "createUser");
+  assert.deepEqual(authCalls[1], { op: "setUserDisabled", uid: "u-new", disabled: true });
+  assert.deepEqual(authCalls[2], { op: "setUserDisabled", uid: "u-new", disabled: false });
 });
 
 test("PoC-1: rate limiter (429) and quota warnings (70%, 85%, 95%) work as specified", async () => {
