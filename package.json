@@ -1,0 +1,12 @@
+{
+  "name": "blog-studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Blog Studio — Multi-user, role-based blog authoring and management platform (Phase 0 PoC Validation)",
+  "scripts": {
+    "test:poc1": "node --test worker/tests/poc1.test.js",
+    "bench:poc1": "node poc/poc-01/benchmark.js",
+    "scan:secrets": "node poc/poc-01/secret-scan.js"
+  }
+}

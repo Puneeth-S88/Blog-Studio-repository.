@@ -1,0 +1,71 @@
+{
+  "environment": "local-node-v24-in-memory",
+  "note": "Measures local JS/WebCrypto CPU+execution time; live Cloudflare Worker CPU telemetry pending Cloudflare sign-in.",
+  "timestamp": "2026-12-25T04:54:36.582Z",
+  "iterationsPerEndpoint": 1000,
+  "results": [
+    {
+      "endpoint": "GET /health",
+      "requests": 1000,
+      "errors": 0,
+      "p50Ms": 0.04,
+      "p95Ms": 0.097,
+      "p99Ms": 0.333,
+      "maxMs": 33.596
+    },
+    {
+      "endpoint": "POST /auth/verify",
+      "requests": 1000,
+      "errors": 0,
+      "p50Ms": 0.259,
+      "p95Ms": 0.388,
+      "p99Ms": 0.55,
+      "maxMs": 3.384
+    },
+    {
+      "endpoint": "POST /users",
+      "requests": 1000,
+      "errors": 0,
+      "p50Ms": 0.544,
+      "p95Ms": 0.745,
+      "p99Ms": 1.117,
+      "maxMs": 4.248
+    },
+    {
+      "endpoint": "POST /users/:id/status",
+      "requests": 1000,
+      "errors": 0,
+      "p50Ms": 0.445,
+      "p95Ms": 0.651,
+      "p99Ms": 1.013,
+      "maxMs": 2.392
+    },
+    {
+      "endpoint": "PUT /projects/:p/members/:uid",
+      "requests": 1000,
+      "errors": 0,
+      "p50Ms": 0.461,
+      "p95Ms": 0.898,
+      "p99Ms": 1.352,
+      "maxMs": 16.75
+    },
+    {
+      "endpoint": "POST /reviews/:r/decision",
+      "requests": 1000,
+      "errors": 0,
+      "p50Ms": 0.421,
+      "p95Ms": 1.016,
+      "p99Ms": 1.77,
+      "maxMs": 5.059
+    },
+    {
+      "endpoint": "POST /audit/append",
+      "requests": 1000,
+      "errors": 0,
+      "p50Ms": 0.437,
+      "p95Ms": 0.911,
+      "p99Ms": 4.464,
+      "maxMs": 24.726
+    }
+  ]
+}
