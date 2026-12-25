@@ -151,4 +151,64 @@ test("PoC-4 Emulator: server-managed collections deny all direct client writes a
     createdAt: { timestampValue: "2026-12-25T00:00:00Z" },
     updatedAt: { timestampValue: "2026-12-25T00:00:00Z" }
   }, "writer-1")).status, 403);
+
+  // 6. 700 KiB accepted, 701 KiB rejected in Firestore Emulator
+  const ok700k = "a".repeat(700 * 1024);
+  const bad701k = "a".repeat(701 * 1024);
+  assert.equal((await clientPatch("projects/proj-a/articles/art-700k", {
+    projectId: { stringValue: "proj-a" },
+    title: { stringValue: "700 KiB Valid" },
+    status: { stringValue: "Draft" },
+    compressedContent: { stringValue: ok700k },
+    createdBy: { stringValue: "writer-1" },
+    updatedBy: { stringValue: "writer-1" },
+    createdAt: { timestampValue: "2026-12-25T00:00:00Z" },
+    updatedAt: { timestampValue: "2026-12-25T00:00:00Z" }
+  }, "writer-1")).status, 200);
+
+  assert.equal((await clientPatch("projects/proj-a/articles/art-701k", {
+    projectId: { stringValue: "proj-a" },
+    title: { stringValue: "701 KiB Invalid" },
+    status: { stringValue: "Draft" },
+    compressedContent: { stringValue: bad701k },
+    createdBy: { stringValue: "writer-1" },
+    updatedBy: { stringValue: "writer-1" },
+    createdAt: { timestampValue: "2026-12-25T00:00:00Z" },
+    updatedAt: { timestampValue: "2026-12-25T00:00:00Z" }
+  }, "writer-1")).status, 403);
+
+  // 7. Immutable revisions: create allowed, update denied
+  assert.equal((await clientPatch("projects/proj-a/articles/art-1/revisions/rev-1", {
+    articleId: { stringValue: "art-1" },
+    projectId: { stringValue: "proj-a" },
+    compressedContent: { stringValue: "rev-1-payload" },
+    createdBy: { stringValue: "writer-1" },
+    createdAt: { timestampValue: "2026-12-25T00:00:00Z" }
+  }, "writer-1")).status, 200);
+
+  assert.equal((await clientPatch("projects/proj-a/articles/art-1/revisions/rev-1", {
+    articleId: { stringValue: "art-1" },
+    projectId: { stringValue: "proj-a" },
+    compressedContent: { stringValue: "tampered-rev" },
+    createdBy: { stringValue: "writer-1" },
+    createdAt: { timestampValue: "2026-12-25T00:00:00Z" }
+  }, "writer-1")).status, 403);
+
+  // 8. Suspended user denied all reads and writes
+  await seedDoc("users/susp-1", {
+    uid: { stringValue: "susp-1" },
+    organizationRole: { stringValue: "Member" },
+    accountStatus: { stringValue: "Suspended" },
+    createdAt: { timestampValue: "2026-12-25T00:00:00Z" },
+    updatedAt: { timestampValue: "2026-12-25T00:00:00Z" }
+  });
+  await seedDoc("projects/proj-a/members/susp-1", {
+    uid: { stringValue: "susp-1" },
+    projectId: { stringValue: "proj-a" },
+    projectRole: { stringValue: "Editor" },
+    status: { stringValue: "Active" },
+    addedAt: { timestampValue: "2026-12-25T00:00:00Z" },
+    addedBy: { stringValue: "super-1" }
+  });
+  assert.equal((await clientGet("projects/proj-a", "susp-1")).status, 403);
 });
