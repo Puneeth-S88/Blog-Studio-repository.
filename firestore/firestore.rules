@@ -1,0 +1,390 @@
+rules_version = '2';
+
+// ============================================================================
+// Blog Studio - Cloud Firestore Security Rules (TRD v1.3 Sections 5.3, 6, 7, PoC-4)
+// ============================================================================
+//
+// Security Invariants:
+//   1. Fail-closed default: deny all reads and writes unless explicitly matched.
+//   2. Lookup budget (PoC-4 criterion D): at most 2 get()/exists() calls per operation.
+//   3. Server-managed identity & RBAC: users/{uid} and members/{uid} are read-only
+//      to clients; all role, membership, and approval transitions are backend-only.
+//   4. Validator Function Pattern: all client-writable collections validate full
+//      schema, types, size bounds, and immutable fields on BOTH create and update.
+//
+// ============================================================================
+// Assumed Data Model
+// ============================================================================
+//
+// Collection: users/{uid}
+//   - uid: string (required, immutable)
+//   - email: string (optional, PII)
+//   - displayName: string (optional)
+//   - role: string (required: 'super_admin' | 'admin' | 'member')
+//   - status: string (required: 'active' | 'suspended' | 'disabled')
+//   - permissions: list<string> (optional, e.g. ['audit.view'])
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (required)
+//
+// Collection: projects/{projectId}
+//   - projectId: string (required, immutable)
+//   - name: string (required)
+//   - status: string (required: 'active' | 'archived')
+//   - createdBy: string (required, immutable)
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (required)
+//
+// Collection: projects/{projectId}/members/{uid}
+//   - uid: string (required, immutable)
+//   - projectId: string (required, immutable)
+//   - role: string (required: 'Writer' | 'Editor' | 'PM' | 'Viewer')
+//   - status: string (required: 'active' | 'inactive' | 'removed')
+//   - addedAt: timestamp (required, immutable)
+//   - addedBy: string (required, immutable)
+//
+// Collection: projects/{projectId}/articles/{articleId}
+//   - articleId: string (optional, 1..128 chars, immutable)
+//   - projectId: string (required, must match path projectId, immutable)
+//   - title: string (required, 1..300 chars)
+//   - slug: string (optional, 1..200 chars)
+//   - status: string (required: 'Draft' | 'InReview' | 'ChangesRequested' | 'Approved' | 'Archived')
+//   - compressedContent: bytes | string (required, <= 716800 bytes / 700 KiB)
+//   - contentEncoding: string (optional, 1..32 chars)
+//   - contentHash: string (optional, 1..128 chars)
+//   - tags: list<string> (optional, <= 20 items)
+//   - createdBy: string (required, must equal auth.uid on create, immutable)
+//   - updatedBy: string (required, must equal auth.uid on client write)
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (required)
+//   - approvedRevisionId: string | null (optional, server-only, immutable by client)
+//   - currentRevisionId: string (optional, 1..128 chars)
+//   - revisionCount: int (optional, >= 0)
+//
+// Collection: projects/{projectId}/articles/{articleId}/revisions/{revId}
+//   - revisionId: string (optional, 1..128 chars, immutable)
+//   - articleId: string (required, must match path articleId, immutable)
+//   - projectId: string (required, must match path projectId, immutable)
+//   - compressedContent: bytes | string (required, <= 716800 bytes / 700 KiB)
+//   - contentEncoding: string (optional, 1..32 chars)
+//   - contentHash: string (optional, 1..128 chars)
+//   - summary: string (optional, 0..500 chars)
+//   - createdBy: string (required, must equal auth.uid on create, immutable)
+//   - createdAt: timestamp (required, immutable)
+//
+// Collection: audit_events/{seq} & audit_meta/{doc}
+//   - Server-managed immutable audit log & metadata.
+//
+// Collection: idempotency/{reqId}
+//   - Server-only idempotency keys.
+//
+// ============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ------------------------------------------------------------------------
+    // Fail-closed root default
+    // ------------------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ------------------------------------------------------------------------
+    // Helper Functions
+    // ------------------------------------------------------------------------
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    // Single-lookup user document fetch (1 get() call)
+    function getUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    // Single-lookup project member document fetch (1 get() call)
+    function getMemberDoc(projectId) {
+      return get(/databases/$(database)/documents/projects/$(projectId)/members/$(request.auth.uid));
+    }
+
+    function isUserActiveData(userData) {
+      return (
+        ('status' in userData && userData.status in ['active', 'Active', 'ACTIVE']) ||
+        ('active' in userData && userData.active == true)
+      );
+    }
+
+    function isMemberActiveData(memberData) {
+      return (
+        ('status' in memberData && memberData.status in ['active', 'Active', 'ACTIVE']) ||
+        ('active' in memberData && memberData.active == true)
+      );
+    }
+
+    function isOrgSuperAdminData(userData) {
+      return 'role' in userData &&
+        userData.role in ['super_admin', 'SuperAdmin', 'SUPER_ADMIN', 'Super Admin'];
+    }
+
+    function isOrgAdminData(userData) {
+      return 'role' in userData &&
+        userData.role in [
+          'super_admin', 'SuperAdmin', 'SUPER_ADMIN', 'Super Admin',
+          'admin', 'Admin', 'ADMIN'
+        ];
+    }
+
+    function canViewAuditData(userData) {
+      return isOrgSuperAdminData(userData) || (
+        'role' in userData &&
+        userData.role in ['admin', 'Admin', 'ADMIN'] &&
+        'permissions' in userData &&
+        userData.permissions is list &&
+        'audit.view' in userData.permissions
+      );
+    }
+
+    function canWriteArticleRole(memberData) {
+      return 'role' in memberData &&
+        memberData.role in ['Writer', 'Editor', 'PM', 'writer', 'editor', 'pm'];
+    }
+
+    // Single-lookup active org admin check (1 get() call)
+    function isActiveOrgAdmin() {
+      let user = getUserDoc();
+      return user != null &&
+        isUserActiveData(user.data) &&
+        isOrgAdminData(user.data);
+    }
+
+    // Single-lookup audit read check (1 get() call)
+    function canReadAudit() {
+      let user = getUserDoc();
+      return user != null &&
+        isUserActiveData(user.data) &&
+        canViewAuditData(user.data);
+    }
+
+    function hasActiveMemberDoc(projectId) {
+      let member = getMemberDoc(projectId);
+      return member != null && isMemberActiveData(member.data);
+    }
+
+    // Project read check: active Org Admin OR active project member (<= 2 get() calls)
+    function canReadProject(projectId) {
+      let user = getUserDoc();
+      return user != null &&
+        isUserActiveData(user.data) &&
+        (isOrgAdminData(user.data) || hasActiveMemberDoc(projectId));
+    }
+
+    // Combined active-member check: uses exactly 2 get() calls total
+    function isActiveProjectMember(projectId) {
+      let user = getUserDoc();
+      let member = getMemberDoc(projectId);
+      return user != null &&
+        member != null &&
+        isUserActiveData(user.data) &&
+        isMemberActiveData(member.data);
+    }
+
+    // Combined active-author check: uses exactly 2 get() calls total
+    function isActiveProjectAuthor(projectId) {
+      let user = getUserDoc();
+      let member = getMemberDoc(projectId);
+      return user != null &&
+        member != null &&
+        isUserActiveData(user.data) &&
+        isMemberActiveData(member.data) &&
+        canWriteArticleRole(member.data);
+    }
+
+    // Schema & Field Helpers
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || isValidString(data[field], minLen, maxLen);
+    }
+
+    function isValidCompressedContent(val) {
+      return (val is bytes && val.size() > 0 && val.size() <= 716800) ||
+             (val is string && val.size() > 0 && val.size() <= 716800);
+    }
+
+    // ------------------------------------------------------------------------
+    // Domain Validators
+    // ------------------------------------------------------------------------
+
+    function isClientDraftStatus(status) {
+      return status in [
+        'Draft', 'draft',
+        'InReview', 'in_review',
+        'ChangesRequested', 'changes_requested'
+      ];
+    }
+
+    function isProtectedArticleStatus(status) {
+      return status in ['Approved', 'approved', 'Archived', 'archived'];
+    }
+
+    function isValidArticle(data, projectId) {
+      return hasRequiredFields([
+          'projectId', 'title', 'status', 'compressedContent',
+          'createdBy', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'articleId', 'projectId', 'title', 'slug', 'status',
+          'compressedContent', 'contentEncoding', 'contentHash',
+          'tags', 'createdBy', 'updatedBy', 'createdAt', 'updatedAt',
+          'approvedRevisionId', 'currentRevisionId', 'revisionCount'
+        ]) &&
+        data.projectId == projectId &&
+        isValidString(data.title, 1, 300) &&
+        isValidOptionalString(data, 'articleId', 1, 128) &&
+        isValidOptionalString(data, 'slug', 1, 200) &&
+        data.status in [
+          'Draft', 'draft',
+          'InReview', 'in_review',
+          'ChangesRequested', 'changes_requested',
+          'Approved', 'approved',
+          'Archived', 'archived'
+        ] &&
+        isValidCompressedContent(data.compressedContent) &&
+        isValidOptionalString(data, 'contentEncoding', 1, 32) &&
+        isValidOptionalString(data, 'contentHash', 1, 128) &&
+        (!('tags' in data) || (data.tags is list && data.tags.size() <= 20)) &&
+        isValidString(data.createdBy, 1, 128) &&
+        data.updatedBy == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        (!('approvedRevisionId' in data) || data.approvedRevisionId == null || isValidString(data.approvedRevisionId, 1, 128)) &&
+        isValidOptionalString(data, 'currentRevisionId', 1, 128) &&
+        (!('revisionCount' in data) || (data.revisionCount is int && data.revisionCount >= 0));
+    }
+
+    function isValidRevision(data, projectId, articleId) {
+      return hasRequiredFields([
+          'projectId', 'articleId', 'compressedContent', 'createdBy', 'createdAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'revisionId', 'projectId', 'articleId', 'compressedContent',
+          'contentEncoding', 'contentHash', 'summary', 'createdBy', 'createdAt'
+        ]) &&
+        isValidOptionalString(data, 'revisionId', 1, 128) &&
+        data.projectId == projectId &&
+        data.articleId == articleId &&
+        isValidCompressedContent(data.compressedContent) &&
+        isValidOptionalString(data, 'contentEncoding', 1, 32) &&
+        isValidOptionalString(data, 'contentHash', 1, 128) &&
+        isValidOptionalString(data, 'summary', 0, 500) &&
+        data.createdBy == request.auth.uid &&
+        data.createdAt is timestamp;
+    }
+
+    // ------------------------------------------------------------------------
+    // Collection Rules
+    // ------------------------------------------------------------------------
+
+    // users/{uid}:
+    //   - Authenticated active user can read own user doc (0 get() calls).
+    //   - Active Super Admin / Admin can read user docs (1 get() call).
+    //   - All client writes denied (managed only by trusted backend).
+    match /users/{uid} {
+      allow read: if isAuthenticated() && (
+        (isOwner(uid) && resource != null && isUserActiveData(resource.data)) ||
+        isActiveOrgAdmin()
+      );
+      allow create, update, delete: if false;
+    }
+
+    // projects/{projectId}:
+    //   - Active project members OR active Org Super Admin / Admin can read (<= 2 get() calls).
+    //   - All client writes denied.
+    match /projects/{projectId} {
+      allow read: if isAuthenticated() && canReadProject(projectId);
+      allow create, update, delete: if false;
+
+      // projects/{projectId}/members/{uid}:
+      //   - Active project members can read (2 get() calls).
+      //   - All client writes denied (managed by trusted backend).
+      match /members/{uid} {
+        allow read: if isAuthenticated() && isActiveProjectMember(projectId);
+        allow create, update, delete: if false;
+      }
+
+      // projects/{projectId}/articles/{articleId}:
+      //   - Active project members can read (2 get() calls).
+      //   - Active Writer/Editor/PM can create/update draft articles only,
+      //     without modifying server-only fields, and with compressedContent <= 700 KiB.
+      //   - Viewer cannot write; delete denied for all clients.
+      match /articles/{articleId} {
+        allow read: if isAuthenticated() && isActiveProjectMember(projectId);
+
+        allow create: if isAuthenticated() &&
+          isActiveProjectAuthor(projectId) &&
+          isValidArticle(request.resource.data, projectId) &&
+          request.resource.data.status in ['Draft', 'draft'] &&
+          request.resource.data.createdBy == request.auth.uid &&
+          (!('approvedRevisionId' in request.resource.data) || request.resource.data.approvedRevisionId == null);
+
+        allow update: if isAuthenticated() &&
+          isActiveProjectAuthor(projectId) &&
+          isValidArticle(request.resource.data, projectId) &&
+          !isProtectedArticleStatus(resource.data.status) &&
+          isClientDraftStatus(request.resource.data.status) &&
+          areImmutableFieldsUnchanged(['articleId', 'projectId', 'createdBy', 'createdAt', 'approvedRevisionId']);
+
+        allow delete: if false;
+
+        // projects/{projectId}/articles/{articleId}/revisions/{revId}:
+        //   - Active project members can read (2 get() calls).
+        //   - Active Writer/Editor/PM can create immutable revisions (2 get() calls).
+        //   - Update and delete denied (immutable once created).
+        match /revisions/{revId} {
+          allow read: if isAuthenticated() && isActiveProjectMember(projectId);
+          allow create: if isAuthenticated() &&
+            isActiveProjectAuthor(projectId) &&
+            isValidRevision(request.resource.data, projectId, articleId);
+          allow update, delete: if false;
+        }
+      }
+    }
+
+    // audit_events/{seq} & audit_meta/{doc}:
+    //   - All client writes denied.
+    //   - Reads restricted to active Super Admin or active Admin with 'audit.view' (1 get() call).
+    match /audit_events/{seq} {
+      allow read: if isAuthenticated() && canReadAudit();
+      allow create, update, delete: if false;
+    }
+
+    match /audit_meta/{doc} {
+      allow read: if isAuthenticated() && canReadAudit();
+      allow create, update, delete: if false;
+    }
+
+    // idempotency/{reqId}:
+    //   - All client reads and writes denied.
+    match /idempotency/{reqId} {
+      allow read, write: if false;
+    }
+  }
+}
